@@ -435,7 +435,25 @@ function clearOutputs(){
 }
 
 // Deja el motor y el vídeo listos en segundo plano mientras miras los clips.
-function warmUp(){
+async function warmUp(){
+  // No descargar FFmpeg por adelantado si el navegador puede intentar WebCodecs.
+  // FFmpeg se carga automáticamente si el intento acelerado no funciona.
+  try{
+    if(typeof VideoEncoder !== "undefined" &&
+       (HTMLMediaElement.prototype.captureStream || HTMLMediaElement.prototype.mozCaptureStream) &&
+       typeof VideoEncoder.isConfigSupported === "function"){
+      const support = await VideoEncoder.isConfigSupported({
+        codec:"avc1.42001f",width:1080,height:1920,bitrate:14000000,
+        framerate:45,hardwareAcceleration:"prefer-hardware"
+      });
+      if(support && support.supported){
+        setProgress(100,"Aceleración de vídeo disponible","El navegador intentará usar la GPU. FFmpeg se usará automáticamente si no es compatible.");
+        return;
+      }
+    }
+  }catch(error){
+    console.info("[ClipFinder] WebCodecs no disponible; se preparará FFmpeg.",error);
+  }
   ensureInput().then(() => {
     setProgress(100,"Motor listo","Elige el formato y pulsa Descargar en el clip que quieras.");
   }).catch(error => {
@@ -687,10 +705,8 @@ function renderClip(index, segment, fmt, onProgress){
     if(token !== outputToken) throw cancelledError();
     if(outputCache.has(key)) return outputCache.get(key);
 
-    const input = await ensureInput();
     const duration = Math.max(1, segment.end - segment.start);
-    const reactionFilePath = useReaction ? await ensureReactionInput() : null;
-    const reactionSeek = reactionFilePath ? reactionSeekFor(segment, duration) : 0;
+    const reactionSeek = useReaction ? reactionSeekFor(segment, duration) : 0;
     const output = `out_${index}_${fmt}.mp4`;
 
     currentJob = {kind:"export", duration, onProgress};
@@ -700,13 +716,15 @@ function renderClip(index, segment, fmt, onProgress){
       if(fmt === "9x16"){
         try{
           resultBlob = await renderClipHardware(segment,onProgress);
-          console.info("[ClipFinder] Exportación con WebCodecs y aceleración por hardware solicitada.");
+          console.info("[ClipFinder] Exportación WebCodecs completada; se solicitó aceleración por hardware.");
         }catch(hardwareError){
           console.warn("[ClipFinder] Aceleración no disponible; se usa FFmpeg:",hardwareError);
           addFfmpegLog("Aceleración por hardware no disponible: " + (hardwareError?.message || hardwareError) + ". Se continúa con FFmpeg.");
         }
       }
       if(!resultBlob){
+        const input = await ensureInput();
+        const reactionFilePath = useReaction ? await ensureReactionInput() : null;
         const code = await ffmpeg.exec(buildExportArgs(fmt, segment.start, duration, input, output, reactionFilePath, reactionSeek));
         if(code !== 0) throw new Error(`FFmpeg terminó con código ${code}. Mira el registro de abajo.`);
         const data = await ffmpeg.readFile(output);
