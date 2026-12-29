@@ -236,6 +236,7 @@ function setVideoFile(file){
     const duration = Number(sourceVideo.duration);
     if (Number.isFinite(duration) && duration > 0) {
       videoDuration = duration;
+      ensureEngine().catch(() => {}); // adelanta la carga del motor mientras preparas los clips
       videoWidth = sourceVideo.videoWidth;
       videoHeight = sourceVideo.videoHeight;
       fileInfo.innerHTML = `<b>${escapeHtml(file.name)}</b><span>${formatSize(file.size)} · ${formatTime(videoDuration)}</span>`;
@@ -250,6 +251,7 @@ function setVideoFile(file){
     const duration = Number(sourceVideo.duration);
     if (!videoDuration && Number.isFinite(duration) && duration > 0) {
       videoDuration = duration;
+      ensureEngine().catch(() => {}); // adelanta la carga del motor mientras preparas los clips
       videoWidth = sourceVideo.videoWidth;
       videoHeight = sourceVideo.videoHeight;
       fileInfo.innerHTML = `<b>${escapeHtml(file.name)}</b><span>${formatSize(file.size)} · ${formatTime(videoDuration)}</span>`;
