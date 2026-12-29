@@ -21,17 +21,19 @@ let ffmpeg = null;
 let fetchFile = null;
 let toBlobURL = null;
 let ffmpegReady = false;
+let currentJob = {kind:"none"};   // trabajo de FFmpeg en curso (para la barra de progreso)
 let ffmpegQueue = Promise.resolve();
 let videoWidth = 0;
 let videoHeight = 0;
 let enginePromise = null;         // carga del motor (una sola vez)
+let inputPromise = null;          // vídeo original ya escrito en la memoria de FFmpeg
+let inputName = null;
 let outputToken = 0;              // cambia al generar de nuevo o al subir otro vídeo
 const outputCache = new Map();    // "clip-formato" -> URL del MP4 ya convertido
 let previewStop = null;
 
 // Altura máxima de los clips en modo "Original". Bájala (p. ej. 540) para ir más rápido.
 const MAX_HEIGHT = 720;
-const FPS = 45;
 
 // Todas las operaciones de FFmpeg pasan por una cola: así nunca se mezclan
 // la generación de clips y las conversiones de formato al descargar.
@@ -57,6 +59,8 @@ function getDownloadFormat(){
 let reactionFile = null;          // File del vídeo de reacción
 let reactionDuration = 0;         // duración del vídeo de reacción, en segundos
 let reactionVideoUrl = null;      // URL de objeto para sondear su duración
+let reactionInputPromise = null;  // vídeo de reacción ya escrito en la memoria de FFmpeg
+let reactionInputName = null;
 
 function hasReactionVideo(){
   return !!reactionFile;
@@ -94,6 +98,15 @@ function updateReactionFileInfo(){
   dzText.textContent = "Cambiar vídeo de reacción";
 }
 
+function resetReactionInput(){
+  if(ffmpegReady && reactionInputName){
+    const old = reactionInputName;
+    ffmpeg.deleteFile(old).catch(()=>{});
+  }
+  reactionInputPromise = null;
+  reactionInputName = null;
+}
+
 function setReactionFile(file){
   if(!file) return;
   const looksVideo = file.type.startsWith("video/") || /\.(mp4|mov|webm|mkv|mpeg|mpg)$/i.test(file.name);
@@ -102,6 +115,7 @@ function setReactionFile(file){
     return;
   }
 
+  resetReactionInput();
   clearOutputs(); // los clips ya generados dejan de valer: cambia lo que se superpone
 
   reactionFile = file;
@@ -122,6 +136,7 @@ function setReactionFile(file){
 }
 
 function clearReactionFile(){
+  resetReactionInput();
   clearOutputs();
   reactionFile = null;
   reactionDuration = 0;
@@ -129,6 +144,23 @@ function clearReactionFile(){
   const input = document.getElementById("reactionVideoInput");
   if(input) input.value = "";
   updateReactionFileInfo();
+}
+
+// Escribe el vídeo de reacción en la memoria de FFmpeg una sola vez
+// (se reutiliza entre clips y formatos mientras no cambie el fichero).
+function ensureReactionInput(){
+  if(!reactionFile) return Promise.resolve(null);
+  if(!reactionInputPromise){
+    const file = reactionFile;
+    reactionInputPromise = (async () => {
+      await ensureEngine();
+      const name = `reaction_input.${getInputExtension(file)}`;
+      await ffmpeg.writeFile(name, await fetchFile(file));
+      reactionInputName = name;
+      return name;
+    })().catch(err => { reactionInputPromise = null; throw err; });
+  }
+  return reactionInputPromise;
 }
 
 // Punto de entrada del vídeo de reacción para un clip concreto: si la
@@ -192,6 +224,7 @@ function setVideoFile(file){
   videoDuration = 0;
   videoWidth = 0;
   videoHeight = 0;
+  resetInput();
   clearOutputs();
   generateBtn.disabled = true;
   resultsSection.classList.add("hidden");
@@ -306,73 +339,51 @@ function addFfmpegLog(message){
 
 /* ---------- Motor FFmpeg ---------- */
 
-// Cada motor FFmpeg.wasm usa un solo núcleo del procesador. Para ir más rápido
-// se cargan varios y cada uno convierte un trozo del mismo clip a la vez.
-function engineCount(){
-  const cores = navigator.hardwareConcurrency || 2;
-  const memory = navigator.deviceMemory || 4;
-  if(memory < 4 || cores < 2) return 1;
-  if(/Android|iPhone|iPad|Mobi/i.test(navigator.userAgent)) return 2;
-  return cores >= 8 ? 4 : cores >= 4 ? 3 : 2;
-}
-
-let maxEngines = engineCount();
-let coreURLs = null;              // núcleo descargado una sola vez para todos los motores
-const helpers = [];               // motores extra (promesas)
-
-async function createEngine(){
-  const ffmpegModule = await import("https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.12.10/dist/esm/index.js");
-  const engine = new ffmpegModule.FFmpeg();
-  engine.mounted = {};
-
-  engine.on("log", ({message}) => {
-    console.log("[ClipFinder FFmpeg]", message);
-    if(/error|invalid|failed|unable|unknown|no such|not supported/i.test(message)) addFfmpegLog(message);
-  });
-
-  // "time" son los microsegundos ya codificados del trozo actual.
-  engine.on("progress", ({time}) => {
-    if(engine.onTime && Number.isFinite(time) && time > 0) engine.onTime(time / 1e6);
-  });
-
-  // Si falla la carga, mostramos un error en vez de quedarnos en el 3 %.
-  let timer;
-  try{
-    await Promise.race([
-      engine.load({
-        // El worker principal debe ser del mismo origen (GitHub Pages).
-        classWorkerURL: new URL("./ffmpeg-worker.js", document.baseURI).href,
-        ...coreURLs
-      }),
-      new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error("Timeout cargando FFmpeg (90 s). Revisa la consola (F12).")), 90000);
-      })
-    ]);
-  }catch(err){
-    engine.terminate();
-    throw err;
-  }finally{
-    clearTimeout(timer);
-  }
-  return engine;
-}
-
 async function loadFFmpeg(){
   if(ffmpegReady) return;
   setProgress(3,"Preparando el motor de vídeo…","Descargando el motor MP4. Solo ocurre la primera vez.");
 
-  if(!coreURLs){
-    const utilModule = await import("https://cdn.jsdelivr.net/npm/@ffmpeg/util@0.12.2/dist/esm/index.js");
-    fetchFile = utilModule.fetchFile;
-    toBlobURL = utilModule.toBlobURL;
-    const baseURL = "https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.10/dist/esm";
-    coreURLs = {
-      coreURL: await toBlobURL(`${baseURL}/ffmpeg-core.js`, "text/javascript"),
-      wasmURL: await toBlobURL(`${baseURL}/ffmpeg-core.wasm`, "application/wasm")
-    };
-  }
+  const ffmpegModule = await import("https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.12.10/dist/esm/index.js");
+  const utilModule = await import("https://cdn.jsdelivr.net/npm/@ffmpeg/util@0.12.2/dist/esm/index.js");
 
-  ffmpeg = await createEngine();
+  ffmpeg = new ffmpegModule.FFmpeg();
+  fetchFile = utilModule.fetchFile;
+  toBlobURL = utilModule.toBlobURL;
+
+  ffmpeg.on("log", ({message}) => {
+    console.log("[ClipFinder FFmpeg]", message);
+    if(/error|invalid|failed|unable|unknown|no such|not supported/i.test(message)) addFfmpegLog(message);
+  });
+
+  // Progreso real del clip que se está convirtiendo (0..1).
+  // "time" son microsegundos ya codificados; se compara con la duración del clip
+  // (el "progress" de la librería se calcula sobre el vídeo entero y no sirve aquí).
+  ffmpeg.on("progress", ({progress,time}) => {
+    if(currentJob.kind !== "export") return;
+    let p = Number.isFinite(time) && time > 0 && currentJob.duration
+      ? (time / 1e6) / currentJob.duration
+      : progress;
+    if(!Number.isFinite(p)) return;
+    currentJob.onProgress(Math.max(0, Math.min(1, p)));
+  });
+
+  const baseURL = "https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.10/dist/esm";
+  const localWorkerURL = new URL("./ffmpeg-worker.js", document.baseURI).href;
+
+  const loadPromise = ffmpeg.load({
+    // El worker principal debe ser del mismo origen (GitHub Pages).
+    classWorkerURL: localWorkerURL,
+    coreURL: await toBlobURL(`${baseURL}/ffmpeg-core.js`, "text/javascript"),
+    wasmURL: await toBlobURL(`${baseURL}/ffmpeg-core.wasm`, "application/wasm")
+  });
+
+  // Si falla la carga, mostramos un error en vez de quedarnos en el 3 %.
+  await Promise.race([
+    loadPromise,
+    new Promise((_, reject) =>
+      setTimeout(() => reject(new Error("Timeout cargando FFmpeg (90 s). Revisa la consola (F12).")), 90000)
+    )
+  ]);
   ffmpegReady = true;
 }
 
@@ -380,36 +391,39 @@ function ensureEngine(){
   if(!enginePromise){
     enginePromise = loadFFmpeg().catch(err => {
       enginePromise = null;
+      try{ ffmpeg && ffmpeg.terminate(); }catch(_){}
       ffmpeg = null;
+      reactionInputPromise = null; // el FS del motor anterior ya no existe
+      reactionInputName = null;
       throw err;
     });
   }
   return enginePromise;
 }
 
-// Devuelve el motor principal más los extra que se hayan podido cargar.
-async function getEngines(){
-  await ensureEngine();
-  while(helpers.length < maxEngines - 1) helpers.push(createEngine().catch(() => null));
-  const extra = (await Promise.all(helpers)).filter(Boolean);
-  return [ffmpeg, ...extra];
+// Copia el vídeo original a la memoria de FFmpeg (una sola vez por vídeo).
+function ensureInput(){
+  if(!inputPromise){
+    const file = selectedFile;
+    inputPromise = (async () => {
+      await ensureEngine();
+      setProgress(6,"Preparando el vídeo…","Cargando el vídeo en el motor. Solo ocurre una vez.");
+      const name = `input.${getInputExtension(file)}`;
+      await ffmpeg.writeFile(name, await fetchFile(file));
+      inputName = name;
+      return name;
+    })().catch(err => { inputPromise = null; throw err; });
+  }
+  return inputPromise;
 }
 
-function dropHelpers(){
-  maxEngines = 1;
-  helpers.splice(0).forEach(p => p.then(e => e && e.terminate()));
-}
-
-// Monta el archivo en el motor sin copiarlo a memoria (mucho más rápido).
-async function mountFile(engine, dir, file){
-  const path = `/${dir}/video.${getInputExtension(file)}`;
-  if(engine.mounted[dir] === file) return path;
-  if(engine.mounted[dir]) await engine.unmount(`/${dir}`);
-  else await engine.createDir(`/${dir}`);
-  engine.mounted[dir] = null;
-  await engine.mount("WORKERFS", {blobs:[{name:path.split("/").pop(), data:file}]}, `/${dir}`);
-  engine.mounted[dir] = file;
-  return path;
+function resetInput(){
+  if(ffmpegReady && inputName){
+    const old = inputName;
+    ffmpeg.deleteFile(old).catch(()=>{});
+  }
+  inputPromise = null;
+  inputName = null;
 }
 
 function clearOutputs(){
@@ -422,9 +436,9 @@ function clearOutputs(){
   }
 }
 
-// Deja los motores listos en segundo plano mientras miras los clips.
+// Deja el motor y el vídeo listos en segundo plano mientras miras los clips.
 function warmUp(){
-  enqueue(getEngines).then(() => {
+  ensureInput().then(() => {
     setProgress(100,"Motor listo","Elige el formato y pulsa Descargar en el clip que quieras.");
   }).catch(error => {
     console.error(error);
@@ -435,8 +449,7 @@ function warmUp(){
 
 /* ---------- Exportación de un clip ---------- */
 
-// Si se indica "frames", genera solo un trozo de imagen (sin audio).
-function buildExportArgs(fmt, start, duration, input, output, reactionFile, reactionSeek, frames){
+function buildExportArgs(fmt, start, duration, input, output, reactionFile, reactionSeek){
   // ORIGINAL: copia directa, sin recodificar. Es la ruta mas rapida.
   // (No admite reacción: al copiar el stream tal cual no hay forma de dibujar nada encima.)
   if(fmt === "original"){
@@ -465,11 +478,11 @@ function buildExportArgs(fmt, start, duration, input, output, reactionFile, reac
 
   let filter;
   if(Math.abs(srcAspect/(W/H) - 1) < 0.02){
-    filter = `[0:v]setpts=PTS-STARTPTS,fps=${FPS},scale=${W}:${H},setsar=1${finalLabel}`;
+    filter = `[0:v]setpts=PTS-STARTPTS,fps=35,scale=${W}:${H},setsar=1${finalLabel}`;
   }else{
     const bw=Math.round(W/8), bh=Math.round(H/8);
     filter =
-      `[0:v]setpts=PTS-STARTPTS,fps=${FPS},split=2[bgsrc][fgsrc];` +
+      `[0:v]setpts=PTS-STARTPTS,fps=35,split=2[bgsrc][fgsrc];` +
       `[bgsrc]scale=${bw}:${bh}:force_original_aspect_ratio=increase,crop=${bw}:${bh},boxblur=3:2,scale=${W}:${H},setsar=1[bg];` +
       `[fgsrc]scale=${W}:${H}:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1[fg];` +
       `[bg][fg]overlay=(W-w)/2:(H-h)/2${finalLabel}`;
@@ -487,11 +500,10 @@ function buildExportArgs(fmt, start, duration, input, output, reactionFile, reac
   }
 
   args.push(
-    ...(frames ? ["-frames:v", String(frames)] : ["-t", String(duration)]),
-    "-filter_complex", filter, "-map", "[v]",
-    ...(frames ? ["-an"] : ["-map", "0:a?", "-c:a", "aac", "-b:a", "128k"]),
+    "-t", String(duration),
+    "-filter_complex", filter, "-map", "[v]", "-map", "0:a?",
     "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18",
-    "-pix_fmt", "yuv420p", "-fps_mode", "cfr", "-threads", "0",
+    "-pix_fmt", "yuv420p", "-fps_mode", "cfr", "-threads", "0", "-c:a", "aac", "-b:a", "128k",
     "-movflags", "+faststart", "-y", output
   );
   return args;
@@ -500,76 +512,6 @@ function cancelledError(){
   const e = new Error("cancelado");
   e.cancelled = true;
   return e;
-}
-
-async function run(engine, args){
-  const code = await engine.exec(args);
-  if(code !== 0) throw new Error(`FFmpeg terminó con código ${code}. Mira el registro de abajo.`);
-}
-
-// Conversión de una sola vez, con un solo motor.
-async function renderSingle(engine, job){
-  const {fmt, start, duration, output, reaction, reactionSeek, onProgress} = job;
-  const input = await mountFile(engine, "in", job.file);
-  const reactionPath = reaction ? await mountFile(engine, "rx", reaction) : null;
-  engine.onTime = t => onProgress(Math.min(1, t / duration));
-  try{
-    await run(engine, buildExportArgs(fmt, start, duration, input, output, reactionPath, reactionSeek));
-  }finally{
-    engine.onTime = null;
-  }
-  const data = await engine.readFile(output);
-  await engine.deleteFile(output);
-  return data;
-}
-
-// Reparte la imagen entre varios motores, saca el audio aparte y lo une
-// todo sin volver a codificar.
-async function renderParallel(engines, job){
-  const {fmt, start, duration, output, reaction, reactionSeek, onProgress} = job;
-  const n = engines.length;
-  const totalFrames = Math.round(duration * FPS);
-  const done = new Array(n).fill(0);
-
-  const results = await Promise.allSettled(engines.map(async (engine, i) => {
-    const first = Math.floor(totalFrames * i / n);
-    const frames = Math.floor(totalFrames * (i + 1) / n) - first;
-    const offset = first / FPS;
-    const input = await mountFile(engine, "in", job.file);
-    const reactionPath = reaction ? await mountFile(engine, "rx", reaction) : null;
-    const args = buildExportArgs(fmt, start + offset, duration, input, "part.mp4", reactionPath, reactionSeek + offset, frames);
-    engine.onTime = t => {
-      done[i] = Math.min(t, frames / FPS);
-      onProgress(Math.min(0.97, done.reduce((a,b) => a + b, 0) / duration));
-    };
-    try{
-      await run(engine, args);
-    }finally{
-      engine.onTime = null;
-    }
-    const data = await engine.readFile("part.mp4");
-    await engine.deleteFile("part.mp4");
-    return data;
-  }));
-  const failed = results.find(r => r.status === "rejected");
-  if(failed) throw failed.reason;
-
-  const main = engines[0];
-  for(let i=0;i<n;i++) await main.writeFile(`part${i}.mp4`, results[i].value);
-  await main.writeFile("parts.txt", results.map((_,i) => `file 'part${i}.mp4'\n`).join(""));
-
-  // Si el vídeo no tiene audio, este paso falla y el clip sale sin sonido.
-  const hasAudio = await main.exec(["-ss", String(start), "-t", String(duration), "-i", await mountFile(main, "in", job.file),
-    "-vn", "-map", "0:a:0", "-c:a", "aac", "-b:a", "128k", "-y", "audio.m4a"]) === 0;
-
-  await run(main, ["-f", "concat", "-safe", "0", "-i", "parts.txt",
-    ...(hasAudio ? ["-i", "audio.m4a", "-map", "0:v", "-map", "1:a"] : ["-map", "0:v"]),
-    "-c", "copy", "-movflags", "+faststart", "-y", output]);
-
-  const data = await main.readFile(output);
-  const temp = [output, "parts.txt", ...results.map((_,i) => `part${i}.mp4`), ...(hasAudio ? ["audio.m4a"] : [])];
-  for(const name of temp) await main.deleteFile(name);
-  return data;
 }
 
 // Convierte UN clip, directamente desde el vídeo original (una sola codificación).
@@ -583,34 +525,26 @@ function renderClip(index, segment, fmt, onProgress){
     if(token !== outputToken) throw cancelledError();
     if(outputCache.has(key)) return outputCache.get(key);
 
+    const input = await ensureInput();
     const duration = Math.max(1, segment.end - segment.start);
-    const reaction = useReaction ? reactionFile : null;
-    const reactionSeek = reaction ? reactionSeekFor(segment, duration) : 0;
-    const job = {fmt, start:segment.start, duration, file:selectedFile, output:`out_${index}_${fmt}.mp4`, reaction, reactionSeek, onProgress};
+    const reactionFilePath = useReaction ? await ensureReactionInput() : null;
+    const reactionSeek = reactionFilePath ? reactionSeekFor(segment, duration) : 0;
+    const output = `out_${index}_${fmt}.mp4`;
 
-    onProgress(0);
-    const engines = await getEngines();
-    // Una reacción más corta que el clip no se puede repartir en trozos.
-    const canSplit = fmt !== "original" && engines.length > 1 &&
-      (!reaction || reactionSeek + duration <= reactionDuration);
-
-    let data;
-    if(canSplit){
-      try{
-        data = await renderParallel(engines, job);
-      }catch(error){
-        console.warn("La conversión en paralelo ha fallado; se usa un solo motor.", error);
-        dropHelpers(); // normalmente es falta de memoria
-        data = await renderSingle(ffmpeg, job);
-      }
-    }else{
-      data = await renderSingle(ffmpeg, job);
+    currentJob = {kind:"export", duration, onProgress};
+    try{
+      onProgress(0);
+      const code = await ffmpeg.exec(buildExportArgs(fmt, segment.start, duration, input, output, reactionFilePath, reactionSeek));
+      if(code !== 0) throw new Error(`FFmpeg terminó con código ${code}. Mira el registro de abajo.`);
+      const data = await ffmpeg.readFile(output);
+      await ffmpeg.deleteFile(output);
+      const url = URL.createObjectURL(new Blob([data], {type:"video/mp4"}));
+      if(token !== outputToken){ URL.revokeObjectURL(url); throw cancelledError(); }
+      outputCache.set(key, url);
+      return url;
+    }finally{
+      currentJob = {kind:"none"};
     }
-
-    const url = URL.createObjectURL(new Blob([data], {type:"video/mp4"}));
-    if(token !== outputToken){ URL.revokeObjectURL(url); throw cancelledError(); }
-    outputCache.set(key, url);
-    return url;
   });
 }
 
