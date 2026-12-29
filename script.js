@@ -45,8 +45,8 @@ function enqueue(fn){
 
 const FORMATS = {
   "original": {label:"Original"},
-  "9x16": {w:720,  h:1280, label:"9:16"},
-  "16x9": {w:1280, h:720,  label:"16:9"}
+  "9x16": {w:540,  h:960, label:"9:16"},
+  "16x9": {w:960, h:540, label:"16:9"}
 };
 
 function getDownloadFormat(){
@@ -501,8 +501,8 @@ function buildExportArgs(fmt, start, duration, input, output, reactionFile, reac
   args.push(
     "-t", String(duration),
     "-filter_complex", filter, "-map", "[v]", "-map", "0:a?",
-    "-c:v", "libx264", "-preset", "ultrafast", "-crf", "28",
-    "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "96k",
+    "-c:v", "libx264", "-preset", "ultrafast", "-crf", "30",
+    "-pix_fmt", "yuv420p", "-threads", "0", "-c:a", "aac", "-b:a", "80k",
     "-movflags", "+faststart", "-y", output
   );
   return args;
