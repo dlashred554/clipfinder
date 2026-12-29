@@ -50,7 +50,7 @@ const FORMATS = {
 
 function getDownloadFormat(){
   const checked = document.querySelector('input[name="downloadFormat"]:checked');
-  return checked && FORMATS[checked.value] ? checked.value : "original";
+  return checked && FORMATS[checked.value] ? checked.value : "9x16";
 }
 
 // El vídeo de reacción (franja arriba del clip) solo tiene sentido cuando se
