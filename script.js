@@ -287,8 +287,7 @@ function escapeHtml(s){
   No pretende decidir semánticamente cuál es "el mejor momento":
   esa detección inteligente requeriría un modelo de IA/backend.
 
-  Duraciones disponibles (segundos): 15 y 25 (menos de 30 s),
-  40 y 60 (de 30 a 60 s). Se cambian en el HTML (value de cada opción).
+  Duraciones disponibles (segundos): 15, 20, 25, 30, 35, 40 y 60. Se cambian en el HTML (value de cada opción).
 */
 const DEFAULT_CLIP_LENGTH = 25;
 
@@ -302,11 +301,10 @@ function buildSegments(duration, target = DEFAULT_CLIP_LENGTH){
   // Si el vídeo es más corto que la duración pedida, se usa el vídeo entero.
   const length = Math.min(target, duration);
 
-  // Siempre se generan 10 clips, repartidos a lo largo de todo el vídeo.
-  // Si el vídeo no da para 10 sin solaparse, se solapan un poco entre sí
-  // en vez de generar menos (salvo que el vídeo sea muy corto: entonces
-  // se genera solo 1, para no repetir el mismo clip 10 veces).
-  const desired = 10;
+  // Se generan hasta 20 clips, repartidos a lo largo de todo el vídeo.
+  // Si el vídeo es demasiado corto, se reduce la cantidad para evitar
+  // repetir prácticamente el mismo fragmento.
+  const desired = 20;
   let count = desired;
   if(duration < length * 1.5) count = 1;
 
