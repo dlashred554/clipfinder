@@ -512,6 +512,170 @@ function cancelledError(){
   return e;
 }
 
+// Ruta acelerada: WebCodecs/Mediabunny intenta codificar H.264 con hardware.
+ // Si el navegador no ofrece la API o falla el encoder, renderClip vuelve a FFmpeg.
+let mediabunnyPromise = null;
+
+async function renderClipHardware(segment, onProgress){
+  if(typeof VideoEncoder === "undefined") throw new Error("WebCodecs no está disponible");
+  const capture = HTMLMediaElement.prototype.captureStream || HTMLMediaElement.prototype.mozCaptureStream;
+  if(!capture) throw new Error("El navegador no permite capturar audio del vídeo");
+
+  if(!mediabunnyPromise){
+    mediabunnyPromise = import("https://cdn.jsdelivr.net/npm/mediabunny@1.66.8/dist/bundles/mediabunny.mjs");
+  }
+  const mb = await mediabunnyPromise;
+  const {Output, Mp4OutputFormat, BufferTarget, CanvasSource, MediaStreamAudioTrackSource, Quality} = mb;
+
+  const makeVideo = async (file, muted) => {
+    const el = document.createElement("video");
+    el.preload = "auto";
+    el.playsInline = true;
+    el.muted = muted;
+    el.src = URL.createObjectURL(file);
+    await new Promise((resolve,reject) => {
+      el.onloadedmetadata = resolve;
+      el.onerror = () => reject(new Error("No se pudo abrir el vídeo para aceleración"));
+    });
+    return el;
+  };
+
+  let main = null, reaction = null, mainUrl = null, reactionUrl = null;
+  let output = null, audioStream = null;
+  try{
+    main = document.createElement("video");
+    main.preload = "auto";
+    main.playsInline = true;
+    main.muted = true;
+    mainUrl = URL.createObjectURL(selectedFile);
+    main.src = mainUrl;
+    await new Promise((resolve,reject) => {
+      main.onloadedmetadata = resolve;
+      main.onerror = () => reject(new Error("No se pudo abrir el vídeo principal"));
+    });
+
+    if(reactionFile){
+      reaction = document.createElement("video");
+      reaction.preload = "auto";
+      reaction.playsInline = true;
+      reaction.muted = true;
+      reactionUrl = URL.createObjectURL(reactionFile);
+      reaction.src = reactionUrl;
+      await new Promise((resolve,reject) => {
+        reaction.onloadedmetadata = resolve;
+        reaction.onerror = () => reject(new Error("No se pudo abrir el vídeo de reacción"));
+      });
+    }
+
+    const seek = (el,time) => new Promise((resolve,reject) => {
+      if(Math.abs(el.currentTime-time) < 0.02) return resolve();
+      el.onseeked = resolve;
+      el.onerror = () => reject(new Error("No se pudo posicionar el vídeo"));
+      el.currentTime = Math.max(0,time);
+    });
+
+    await seek(main, segment.start);
+    if(reaction){
+      await seek(reaction, reactionSeekFor(segment, segment.end-segment.start));
+    }
+
+    const W = 1080, H = 1920, fps = 45;
+    const canvas = document.createElement("canvas");
+    canvas.width = W; canvas.height = H;
+    const ctx = canvas.getContext("2d", {alpha:false});
+    if(!ctx) throw new Error("Canvas no disponible");
+
+    const outputTarget = new BufferTarget();
+    output = new Output({format:new Mp4OutputFormat({fastStart:"in-memory"}), target:outputTarget});
+    const canvasSource = new CanvasSource(canvas, {
+      codec:"avc",
+      quality:new Quality({bitrate:14000000}),
+      hardwareAcceleration:"prefer-hardware",
+      latencyMode:"quality"
+    });
+    output.addVideoTrack(canvasSource,{frameRate:fps});
+
+    audioStream = capture.call(main);
+    const audioTracks = audioStream.getAudioTracks();
+    let audioSource = null;
+    if(audioTracks.length){
+      audioSource = new MediaStreamAudioTrackSource(audioTracks[0], {
+        codec:"aac",
+        quality:new Quality({bitrate:128000})
+      });
+      output.addAudioTrack(audioSource);
+    }
+
+    await output.start();
+    await Promise.all([
+      main.play(),
+      ...(reaction ? [reaction.play()] : [])
+    ]);
+
+    const duration = Math.max(1,segment.end-segment.start);
+    const totalFrames = Math.ceil(duration*fps);
+    const waitFrame = () => new Promise(resolve => requestAnimationFrame(resolve));
+
+    for(let i=0;i<totalFrames;i++){
+      const t = i/fps;
+      if(main.ended || main.currentTime >= segment.end) break;
+
+      if(Math.abs((main.currentTime-segment.start)-t) > 0.16 && i > 0){
+        await waitFrame();
+      }
+
+      const srcW = main.videoWidth || videoWidth || 16;
+      const srcH = main.videoHeight || videoHeight || 9;
+      const aspect = srcW/srcH;
+      ctx.save();
+      if(Math.abs(aspect/(W/H)-1) < 0.02){
+        ctx.drawImage(main,0,0,W,H);
+      }else{
+        const scale = Math.max(W/srcW,H/srcH);
+        const bw = srcW*scale, bh = srcH*scale;
+        ctx.filter = "blur(24px)";
+        ctx.drawImage(main,(W-bw)/2,(H-bh)/2,bw,bh);
+        ctx.filter = "none";
+        const fgScale = Math.min(W/srcW,H/srcH);
+        const fw = srcW*fgScale, fh = srcH*fgScale;
+        ctx.drawImage(main,(W-fw)/2,(H-fh)/2,fw,fh);
+      }
+
+      if(reaction && reaction.readyState >= 2){
+        const stripH = Math.round(H*0.34);
+        const rw = reaction.videoWidth || 16, rh = reaction.videoHeight || 9;
+        const scale = Math.max(W/rw,stripH/rh);
+        const cw = rw*scale, ch = rh*scale;
+        ctx.drawImage(reaction,(W-cw)/2,(stripH-ch)/2,cw,ch);
+      }
+      ctx.restore();
+
+      await canvasSource.add(t,1/fps);
+      onProgress(Math.min(0.99,(i+1)/totalFrames));
+      await waitFrame();
+    }
+
+    main.pause();
+    if(reaction) reaction.pause();
+    canvasSource.close();
+    if(audioSource) audioSource.close();
+    await output.finalize();
+    const buffer = outputTarget.buffer;
+    if(!buffer || !buffer.byteLength) throw new Error("La codificación acelerada no generó un MP4");
+    onProgress(1);
+    return new Blob([buffer],{type:"video/mp4"});
+  }catch(error){
+    try{ if(output && output.state === "started") await output.cancel(); }catch(_){}
+    throw error;
+  }finally{
+    try{ if(main) main.pause(); }catch(_){}
+    try{ if(reaction) reaction.pause(); }catch(_){}
+    try{ if(audioStream) audioStream.getTracks().forEach(track=>track.stop()); }catch(_){}
+    if(mainUrl) URL.revokeObjectURL(mainUrl);
+    if(reactionUrl) URL.revokeObjectURL(reactionUrl);
+  }
+}
+
 // Convierte UN clip, directamente desde el vídeo original (una sola codificación).
 function renderClip(index, segment, fmt, onProgress){
   const useReaction = fmt !== "original" && hasReactionVideo();
@@ -532,11 +696,24 @@ function renderClip(index, segment, fmt, onProgress){
     currentJob = {kind:"export", duration, onProgress};
     try{
       onProgress(0);
-      const code = await ffmpeg.exec(buildExportArgs(fmt, segment.start, duration, input, output, reactionFilePath, reactionSeek));
-      if(code !== 0) throw new Error(`FFmpeg terminó con código ${code}. Mira el registro de abajo.`);
-      const data = await ffmpeg.readFile(output);
-      await ffmpeg.deleteFile(output);
-      const url = URL.createObjectURL(new Blob([data], {type:"video/mp4"}));
+      let resultBlob = null;
+      if(fmt === "9x16"){
+        try{
+          resultBlob = await renderClipHardware(segment,onProgress);
+          console.info("[ClipFinder] Exportación con WebCodecs y aceleración por hardware solicitada.");
+        }catch(hardwareError){
+          console.warn("[ClipFinder] Aceleración no disponible; se usa FFmpeg:",hardwareError);
+          addFfmpegLog("Aceleración por hardware no disponible: " + (hardwareError?.message || hardwareError) + ". Se continúa con FFmpeg.");
+        }
+      }
+      if(!resultBlob){
+        const code = await ffmpeg.exec(buildExportArgs(fmt, segment.start, duration, input, output, reactionFilePath, reactionSeek));
+        if(code !== 0) throw new Error(`FFmpeg terminó con código ${code}. Mira el registro de abajo.`);
+        const data = await ffmpeg.readFile(output);
+        await ffmpeg.deleteFile(output);
+        resultBlob = new Blob([data], {type:"video/mp4"});
+      }
+      const url = URL.createObjectURL(resultBlob);
       if(token !== outputToken){ URL.revokeObjectURL(url); throw cancelledError(); }
       outputCache.set(key, url);
       return url;
