@@ -476,11 +476,11 @@ function buildExportArgs(fmt, start, duration, input, output, reactionFile, reac
 
   let filter;
   if(Math.abs(srcAspect/(W/H) - 1) < 0.02){
-    filter = `[0:v]fps=45,scale=${W}:${H},setsar=1${finalLabel}`;
+    filter = `[0:v]setpts=PTS-STARTPTS,fps=45,scale=${W}:${H},setsar=1${finalLabel}`;
   }else{
     const bw=Math.round(W/8), bh=Math.round(H/8);
     filter =
-      `[0:v]fps=45,split=2[bgsrc][fgsrc];` +
+      `[0:v]setpts=PTS-STARTPTS,fps=45,split=2[bgsrc][fgsrc];` +
       `[bgsrc]scale=${bw}:${bh}:force_original_aspect_ratio=increase,crop=${bw}:${bh},boxblur=3:2,scale=${W}:${H},setsar=1[bg];` +
       `[fgsrc]scale=${W}:${H}:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1[fg];` +
       `[bg][fg]overlay=(W-w)/2:(H-h)/2${finalLabel}`;
@@ -501,7 +501,7 @@ function buildExportArgs(fmt, start, duration, input, output, reactionFile, reac
     "-t", String(duration),
     "-filter_complex", filter, "-map", "[v]", "-map", "0:a?",
     "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18",
-    "-pix_fmt", "yuv420p", "-threads", "0", "-c:a", "aac", "-b:a", "128k",
+    "-pix_fmt", "yuv420p", "-fps_mode", "cfr", "-threads", "0", "-c:a", "aac", "-b:a", "128k",
     "-movflags", "+faststart", "-y", output
   );
   return args;
