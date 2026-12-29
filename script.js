@@ -476,11 +476,11 @@ function buildExportArgs(fmt, start, duration, input, output, reactionFile, reac
 
   let filter;
   if(Math.abs(srcAspect/(W/H) - 1) < 0.02){
-    filter = `[0:v]fps=30,scale=${W}:${H},setsar=1${finalLabel}`;
+    filter = `[0:v]fps=60,scale=${W}:${H},setsar=1${finalLabel}`;
   }else{
     const bw=Math.round(W/8), bh=Math.round(H/8);
     filter =
-      `[0:v]fps=30,split=2[bgsrc][fgsrc];` +
+      `[0:v]fps=60,split=2[bgsrc][fgsrc];` +
       `[bgsrc]scale=${bw}:${bh}:force_original_aspect_ratio=increase,crop=${bw}:${bh},boxblur=3:2,scale=${W}:${H},setsar=1[bg];` +
       `[fgsrc]scale=${W}:${H}:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1[fg];` +
       `[bg][fg]overlay=(W-w)/2:(H-h)/2${finalLabel}`;
